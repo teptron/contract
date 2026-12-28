@@ -1,0 +1,15 @@
+node_modules/
+build/
+*.log
+
+# Keys and settings of a deployment never belong here.
+.env
+.env.*
+*.key
+*.pem
+
+# Editors and systems
+.idea/
+.vscode/
+*.swp
+.DS_Store

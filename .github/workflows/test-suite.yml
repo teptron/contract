@@ -1,0 +1,45 @@
+name: Test Suite
+
+on:
+  # Branches only: a bare `push:` also fires on tag pushes and would run the
+  # suite twice over the same commit.
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  test:
+    name: Build and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v5
+
+      - name: Install Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      # The build downloads TRON's Solidity compiler once.
+      - name: Cache the compiler
+        uses: actions/cache@v4
+        with:
+          path: ~/.tronbox/solc
+          key: tron-solc-0.8.20
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build and test
+        run: npm test
