@@ -40,15 +40,17 @@ contract that is used much also pays the *dynamic Energy* surcharge, which was z
 | `unstake`, nothing to do | 7,628 | 280 |
 | `collectUnfrozen`, stake returned and two groups funded | 87,832 | 280 |
 | `collectUnfrozen`, nothing to do | 6,564 | 280 |
-| `settleEpochs`, nothing to do | 7,068 | 314 |
-| `withdraw`, a part | 42,639 | 346 |
-| `withdraw`, the rest of an exit | 52,787 | 346 |
-| `withdraw`, a whole exit, the last of its group | 63,023 | 346 |
+| `settleEpochs`, nothing to do | 7,190 | 314 |
+| `withdraw`, a part | 42,665 | 346 |
+| `withdraw`, the rest of an exit | 52,813 | 346 |
+| `withdraw`, a whole exit, the last of its group | 63,049 | 346 |
 | `endLease` | 18,551 | 314 |
 | `endLeases`, eight | 143,691 | 604 |
 | `collectVotingRewards` | 48,075 | 280 |
 | `collectVotingRewards`, nothing to do | 1,689 | 280 |
 | `addRewards`, own TRX | 19,290 | 351 |
+
+The owner of an exit may be a contract. What its own code uses when it is paid comes on top of `withdraw`.
 
 ## Leases
 

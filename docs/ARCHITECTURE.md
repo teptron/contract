@@ -96,15 +96,17 @@ move the time of the next round (`nextUnstakeAt`).
 
 **Turning back.** `cancelUnmint(id, minShares)` gives the owner new TEP for the exit's amount at the
 present price. It works only while the group is open. A group is sealed by an `unstake()` that takes
-something, and also by `settleEpochs`, which anyone may call at any time.
+something, or by `settleEpochs` once the TRX in the pool cover every exit there is. Anyone may call
+either, but neither seals a group for which the pool has nothing yet and has taken nothing.
 
 **How long it takes.** There is no upper bound in the contract. An exit waits for free stake (a
 lease lasts up to 30 days from its last payment), for the next round, for the network's delay, and
 for the groups before its own. A small exit in a large group waits for the whole group.
 
-**Contracts as holders.** `withdraw` pays with `transfer`, which leaves the receiver 2,300 Energy.
-An exit of a contract that needs more to take TRX cannot be paid, and its owner cannot be changed.
-Such a contract should not call `unmint`.
+**Contracts as holders.** A contract is paid like any owner. Its code runs when the TRX come, on the
+Energy of whoever called `withdraw`, with no limit set by the pool: set a fee limit before you pay
+out somebody else's exit. A contract that refuses TRX cannot be paid, and the owner of an exit cannot
+be changed: such a contract should not call `unmint`.
 
 ### Fresh exits
 

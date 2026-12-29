@@ -377,9 +377,13 @@ contract TronEnergyPool {
         amount=_collectUnfrozen();
         _settleEpochs(MAX_EXIT_GROUPS);
     }
+    // Anyone may call this, so it seals the open group only once the cash covers every
+    // exit there is: nothing has to be unstaked for the group then. Sealed sooner, its
+    // owners would lose the right to turn back and get nothing for it.
     function settleEpochs(uint8 maxEpochs) external returns(uint256 processed) {
         if(maxEpochs==0||maxEpochs>MAX_EXIT_GROUPS)revert Invalid();
-        _collectUnfrozen();_sealOpenEpoch();
+        _collectUnfrozen();
+        if(accountedLiquid>=totalReserved)_sealOpenEpoch();
         return _settleEpochs(maxEpochs);
     }
     // Advance only through unfunded groups; fully funded sleeping owners are skipped.
@@ -394,7 +398,10 @@ contract TronEnergyPool {
         }
         settleCursor=cursor;
     }
-    // Any caller can pay a funded ticket, always to its recorded owner.
+    // Any caller can pay a funded ticket, always to its recorded owner. An owner that is
+    // a contract runs its own code when it is paid, on the caller's Energy and without a
+    // bound of ours; by then everything is written, so a call from there finds the exit
+    // as it is after this payment.
     function withdraw(uint256 id,uint128 assets) external {
         ExitTicket storage t=exitTickets[id];
         if(t.owner==address(0)||assets==0||assets>t.assets)revert Invalid();
@@ -408,7 +415,9 @@ contract TronEnergyPool {
         if(votingRewardLiquid>assets)votingRewardLiquid-=assets;else votingRewardLiquid=0;
         if(e.outstanding==0)delete exitEpochs[t.epoch];
         if(t.assets==0)delete exitTickets[id];
-        payable(owner).transfer(assets);emit PrincipalWithdrawn(id,owner,assets);
+        emit PrincipalWithdrawn(id,owner,assets);
+        (bool ok,)=payable(owner).call{value:assets}("");
+        if(!ok)revert Unavailable();
     }
     function _sealOpenEpoch() private {
         ExitEpoch storage e=exitEpochs[openEpoch];

@@ -15,6 +15,7 @@ export const files={
  'UnitPoolHarness.sol':componentRoot+'test/fixtures/UnitPoolHarness.sol',
  'ProxyTokenForwardingProbe.sol':componentRoot+'test/fixtures/ProxyTokenForwardingProbe.sol',
  'RefusingReceiver.sol':componentRoot+'test/fixtures/RefusingReceiver.sol',
+ 'ContractHolder.sol':componentRoot+'test/fixtures/ContractHolder.sol',
 };
 async function solc(){
  const require=createRequire(import.meta.url);

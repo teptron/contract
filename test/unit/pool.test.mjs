@@ -183,7 +183,9 @@ test('anyone may add TRX to the pool, but only the operator classifies TRX alrea
 test('an exit whose group is sealed cannot be turned back: it is paid out, there is no deferred cancellation',async()=>{
  const p=await unitPool();await p.call('seedShares',[r.alice,100n*SHARE,100n*TRX]);
  await p.call('unmint',[10n*SHARE,0],'alice');
- await p.call('settleEpochs',[32],'keeper');
+ await p.call('setNetwork',[14,32]);await p.call('setClock',[1_000_000]);
+ await p.call('setFreeStake',[1,100n*TRX]);await p.call('setBlock',[1040]);await p.call('unstake',[],'keeper');
+ assert.equal((await p.read('exitEpochs',1)).isSealed,true);assert.equal((await p.read('exitEpochs',1)).ready,false);
  await p.reverts('cancelUnmint',[1,0],'Unavailable','alice');
  await p.fundCash(10n*TRX);await p.call('settleEpochs',[32],'keeper');
  await p.reverts('cancelUnmint',[1,0],'Unavailable','alice');
@@ -191,6 +193,55 @@ test('an exit whose group is sealed cannot be turned back: it is paid out, there
  const names=artifact('TronEnergyPool').abi.map(x=>x.name||'');
  for(const gone of ['finishCancel','ExitCancelSet'])assert.ok(!names.includes(gone),gone);
  assert.deepEqual(artifact('TronEnergyPool').abi.find(x=>x.name==='exitTickets').outputs.map(x=>x.name),['owner','assets','epoch','madeAt']);
+});
+// Anyone may call settleEpochs. It must not take from an owner the right to turn an exit
+// back while the pool has nothing for it.
+test('settleEpochs leaves the open group open until the TRX for every exit are there, then seals and funds it',async()=>{
+ const p=await unitPool();await p.call('seedShares',[r.alice,100n*SHARE,100n*TRX]);
+ const group=async id=>{const e=await p.read('exitEpochs',id);return [e.outstanding,e.isSealed,e.ready];};
+ await p.call('unmint',[10n*SHARE,0],'alice');await p.call('unmint',[5n*SHARE,0],'alice');
+ for(const cash of [0n,15n*TRX-1n]){
+  if(cash)await p.fundCash(cash);
+  const {result,value}=await p.call('settleEpochs',[32],'bob');
+  assert.equal(value,0n);assert.deepEqual(p.logs(result),[]);
+  assert.deepEqual(await group(1),[15n*TRX,false,false]);assert.equal(await p.read('openEpoch'),1n);
+ }
+ // What was left open can still be turned back, and what remains is covered now.
+ await p.call('cancelUnmint',[2,0],'alice');
+ const {result,value}=await p.call('settleEpochs',[32],'bob');
+ assert.equal(value,1n);assert.deepEqual(p.logs(result).map(e=>e.name),['EpochSealed','EpochReady']);
+ assert.deepEqual(await group(1),[10n*TRX,true,true]);assert.equal(await p.read('openEpoch'),2n);
+ // An empty group is never sealed, however much there is.
+ await p.call('settleEpochs',[32],'bob');assert.equal(await p.read('openEpoch'),2n);
+ // An older group that waits comes first: the cash is its, not the open group's.
+ await p.call('unmint',[20n*SHARE,0],'alice');
+ await p.call('setNetwork',[14,32]);await p.call('setClock',[1_000_000]);
+ await p.call('setFreeStake',[1,100n*TRX]);await p.call('setBlock',[1040]);await p.call('unstake',[],'keeper');
+ const older=(await group(2))[0];assert.deepEqual(await group(2),[older,true,false]);
+ const lacking=await p.read('totalReserved')-await p.read('accountedLiquid');
+ await p.call('unmint',[SHARE,0],'alice');
+ const later=(await group(3))[0];
+ await p.fundCash(lacking+later-1n);await p.call('settleEpochs',[32],'bob');
+ assert.deepEqual(await group(2),[older,true,true]);assert.deepEqual(await group(3),[later,false,false]);
+ await p.fundCash(1n);await p.call('settleEpochs',[32],'bob');
+ assert.deepEqual(await group(3),[later,true,true]);
+ // The first is paid only now: a group ready and not taken counts in what is owed.
+ await p.call('withdraw',[1,10n*TRX],'keeper');assert.equal(await p.read('accountedLiquid'),await p.read('totalReserved'));
+});
+test('one call funds 32 groups at most; the next goes on where it stopped',async()=>{
+ const p=await unitPool();await p.call('seedShares',[r.alice,100n*SHARE,100n*TRX]);await p.call('setFreeStake',[1,100n*TRX]);
+ await p.call('setNetwork',[14,32]);
+ for(let i=1n;i<=33n;i++){
+  await p.call('unmint',[SHARE,0],'alice');
+  await p.call('setBlock',[1000n+40n*i]);await p.call('setClock',[1_000_000n+DAY*i]);await p.call('unstake',[],'keeper');
+ }
+ assert.equal(await p.read('openEpoch'),34n);assert.equal(await p.read('settleCursor'),1n);
+ await p.fundCash(33n*TRX);
+ assert.equal((await p.call('settleEpochs',[32],'bob')).value,32n);
+ assert.equal(await p.read('settleCursor'),33n);assert.equal(await p.read('readyLiabilities'),32n*TRX);
+ await p.reverts('withdraw',[33,TRX],'Unavailable','bob');
+ assert.equal((await p.call('settleEpochs',[32],'bob')).value,1n);
+ await p.call('withdraw',[33,TRX],'bob');
 });
 // The use case: the operator signs deliveries on block N; an exit lands in block N+1 before
 // them. It must not fail them: a fresh exit is left out of what a delegation leaves free.
@@ -335,6 +386,33 @@ test('a group must be fully funded; any caller pays only the fixed owner, includ
  assert.equal((await p.read('exitTickets',1)).assets,20n*TRX);
  await p.call('withdraw',[1,20n*TRX],'keeper');
  assert.equal(await p.read('totalReserved'),0n);assert.equal((await p.read('exitTickets',1)).assets,0n);
+});
+test('a contract that keeps books of what it is paid gets its exit; asking for more within the payment gets it what is its own and no more',async()=>{
+ const p=await unitPool(),holder=await p.deploy('ContractHolder',[]),h=p.at('ContractHolder',holder);
+ await p.call('seedShares',[holder,30n*SHARE,30n*TRX]);await p.call('seedShares',[r.alice,70n*SHARE,70n*TRX]);
+ await h.call('leave',[p.pool,30n*SHARE]);await p.call('unmint',[40n*SHARE,0],'alice');
+ await p.fundCash(70n*TRX);await p.call('settleEpochs',[32],'keeper');
+ const {result}=await p.call('withdraw',[1,10n*TRX],'keeper');
+ assert.deepEqual(result.execResult.logs.map(([,topics,data])=>p.abi.parseLog({topics:topics.map(x=>'0x'+Buffer.from(x).toString('hex')),data:'0x'+Buffer.from(data).toString('hex')})).map(e=>[e.name,e.args.assets]),[['PrincipalWithdrawn',10n*TRX]]);
+ assert.deepEqual([await h.read('received'),await h.read('payments')],[10n*TRX,1n]);
+ // More than is left, more of somebody else's: refused, and the payment itself stands.
+ await h.call('askWithin',[1,15n*TRX+1n]);await p.call('withdraw',[1,5n*TRX],'keeper');
+ assert.equal(await h.read('refused'),true);assert.equal(await h.read('received'),15n*TRX);
+ // The rest of its own, within the payment: paid, once.
+ await h.call('askWithin',[1,9n*TRX]);await p.call('withdraw',[1,6n*TRX],'keeper');
+ assert.deepEqual([await h.read('received'),await h.read('payments')],[30n*TRX,4n]);
+ assert.equal((await p.read('exitTickets',1)).assets,0n);
+ for(const [name,left]of [['totalReserved',40n*TRX],['readyLiabilities',40n*TRX],['accountedLiquid',40n*TRX]])assert.equal(await p.read(name),left,name);
+ assert.equal(await p.balance(p.pool),40n*TRX);assert.equal(await p.balance(holder),30n*TRX);
+ await p.reverts('withdraw',[1,1n],'Invalid','keeper');
+ await p.call('withdraw',[2,40n*TRX],'keeper');assert.equal(await p.balance(p.pool),0n);
+});
+test('a contract that takes no TRX is not paid, and its exit stays as it was',async()=>{
+ const p=await unitPool(),refusing=await p.deploy('RefusingReceiver',[]);
+ await p.call('seedShares',[refusing,10n*SHARE,10n*TRX]);await p.call('unmint',[10n*SHARE,0],refusing);
+ await p.fundCash(10n*TRX);await p.call('settleEpochs',[32],'keeper');
+ await p.reverts('withdraw',[1,10n*TRX],'Unavailable','keeper');
+ assert.equal((await p.read('exitTickets',1)).assets,10n*TRX);assert.equal(await p.read('totalReserved'),10n*TRX);assert.equal(await p.balance(p.pool),10n*TRX);
 });
 test('cadence rounding, zero/overflow fallback and native slot cap',async()=>{
  const p=await unitPool(),maxDays=MAX/DAY;
