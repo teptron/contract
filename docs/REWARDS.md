@@ -58,7 +58,8 @@ of the count; a day from midnight UTC is the usual one.
 payment is divided into equal parts over the periods the lease has left at that moment. A period
 begun counts as whole, the first is the one the payment's block is in, and what does not divide goes
 with the first. Each part is shared when its period is over. So whoever buys TEP gets nothing of the
-periods before, and whoever leaves nothing of those after.
+periods before, and whoever leaves nothing of those after. A payment that moves the end of a running
+lease is for the time it adds: it is divided over the periods from the end the lease had to the new one.
 
 **What was added with `fund()`** is shared as a whole at the next snapshot. The events of `TepRewards` count
 from the moment the pool first names the contract with `setRewards`; what was added before that is not
