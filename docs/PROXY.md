@@ -54,10 +54,10 @@ one goes after the last. A [unit test](../test/unit/pool.test.mjs) holds this li
 | 13 | `balanceOf` | `mapping(address => uint256)` |
 | 14 | `allowance` | `mapping(address => mapping(address => uint256))` |
 | 15 | `exitTickets` | `mapping(uint256 => ExitTicket)` |
-| 16 | `exitEpochs` | `mapping(uint256 => ExitEpoch)` |
+| 16 | `exitOutstanding` | `mapping(uint256 => uint256)` |
 | 17 | `operator`, `operatorEpoch` | `address`, `uint64` from byte 20 |
 | 18 | `operatorDepositKey` | `bytes` |
-| 19 | `payingDelegation` | `bool` |
+| 19 | `unused19` | `bool`, not used any more |
 | 20 | `leaseWord` | `mapping(bytes32 => uint256)` |
 | 21 | `rewards` | `address` |
 | 22 | `exitWindows` | `uint256` |
@@ -68,10 +68,13 @@ Two words are packed by hand, from the lowest bit up:
 
 | Word | Fields |
 | --- | --- |
-| `leaseWord[order]` | receiver (160 bits), amount in SUN (55), paid parts (8), resource (1), end in seconds (32) |
+| `leaseWord[lease]` | receiver (160 bits), amount in SUN (55), paid parts (8), resource (1), end in seconds (32) |
 | `exitWindows` | window length in blocks (8; 0 means 20), block the length was set at (56), number of the window (64), exits of it in SUN (64), exits of the window before (64) |
 
-`leases(order)`, `paidParts(order)`, `exitWindow()` and `freshExits()` read them.
+Up to December 2026 slot 16 held a struct whose first word was the same number; two flags in its second
+word are now reckoned from `openEpoch` and `settleCursor`, and what stands there is not read.
+
+`leases(lease)`, `paidParts(lease)`, `exitWindow()` and `freshExits()` read them.
 
 ## TEP as a TRC-20 token
 

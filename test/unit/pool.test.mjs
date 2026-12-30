@@ -16,9 +16,9 @@ test('pool storage begins with this layout and is only appended to: every variab
   ['totalReserved','7',0,'uint256'],['readyLiabilities','8',0,'uint256'],['votingRewardLiquid','9',0,'uint256'],
   ['nextExitId','10',0,'uint256'],['openEpoch','11',0,'uint256'],['settleCursor','12',0,'uint256'],['balanceOf','13',0,'mapping(address => uint256)'],
   ['allowance','14',0,'mapping(address => mapping(address => uint256))'],
-  ['exitTickets','15',0,'mapping(uint256 => struct TronEnergyPool.ExitTicket)'],['exitEpochs','16',0,'mapping(uint256 => struct TronEnergyPool.ExitEpoch)'],
+  ['exitTickets','15',0,'mapping(uint256 => struct TronEnergyPool.ExitTicket)'],['exitOutstanding','16',0,'mapping(uint256 => uint256)'],
   ['operator','17',0,'address'],['operatorEpoch','17',20,'uint64'],['operatorDepositKey','18',0,'bytes'],
-  ['payingDelegation','19',0,'bool'],['leaseWord','20',0,'mapping(bytes32 => uint256)'],['rewards','21',0,'address'],['exitWindows','22',0,'uint256']];
+  ['unused19','19',0,'bool'],['leaseWord','20',0,'mapping(bytes32 => uint256)'],['rewards','21',0,'address'],['exitWindows','22',0,'uint256']];
  const layout=artifact('TronEnergyPool').storageLayout;
  assert.deepEqual(layout.storage.map(x=>[x.label,x.slot,x.offset,layout.types[x.type].label]),kept);
  const exit=Object.values(layout.types).find(t=>t.label==='struct TronEnergyPool.ExitTicket');
@@ -386,6 +386,7 @@ test('a group must be fully funded; any caller pays only the fixed owner, includ
  assert.equal((await p.read('exitTickets',1)).assets,20n*TRX);
  await p.call('withdraw',[1,20n*TRX],'keeper');
  assert.equal(await p.read('totalReserved'),0n);assert.equal((await p.read('exitTickets',1)).assets,0n);
+ assert.deepEqual([...await p.read('exitTickets',1)],['0x'+'0'.repeat(40),0n,0n,0n],'an exit paid whole leaves nothing');
 });
 test('a contract that keeps books of what it is paid gets its exit; asking for more within the payment gets it what is its own and no more',async()=>{
  const p=await unitPool(),holder=await p.deploy('ContractHolder',[]),h=p.at('ContractHolder',holder);
@@ -429,6 +430,166 @@ test('fixture operator guard rejects a delegation before any native operation',a
  await p.reverts('testSetLease',[ORDER,r.bob,1n<<63n,1_000_100,1],'Invalid','operator');
  await p.reverts('testSetLease',[ORDER,r.bob,TRX-1n,1_000_100,1],'Invalid','operator');
  await p.reverts('testSetLease',[ORDER,r.bob,TRX,1_000_000,1],'Invalid','operator');
+});
+// A lease by its name, on the deposit of `owner`: what the operator sends.
+const KEY='0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798',name=n=>'0x'+n.toString(16).padStart(64,'0');
+async function leasing(free=1000n*TRX){
+ const p=await unitPool();await p.call('setOperator',[r.operator,KEY]);await p.call('setRewards',[r.keeper]);await p.call('setFreeStake',[1,free]);
+ const deposits={};
+ for(const who of ['alice','bob']){deposits[who]=(await p.read('relatedDeposit',r[who])).toLowerCase();await p.fund(deposits[who],1000n*TRX);}
+ const terms=(amount,end,part,order=ORDER,receiver=r.keeper)=>[receiver,amount,end,1,part,end-1n,order];
+ const lease=async n=>{const l=await p.read('leases',n);return [l.receiver.toLowerCase(),l.amount,l.expiry];};
+ // The end the lease has now, unless the test names another.
+ const runs=async n=>{const [,amount,end]=await lease(n);return amount>0n?end:0n;};
+ const pay=async(who,id,order,end)=>id===undefined?p.call('setDelegationPaid',[order,r[who],1n],deposits[who],{value:TRX}):p.call('setLeasePaid',[order,id,end??await runs(id),r[who],1n],deposits[who],{value:TRX});
+ const refused=async(who,id,order,error,end)=>p.reverts('setLeasePaid',[order,id,end??await runs(id),r[who],1n],error,deposits[who],{value:TRX});
+ return {p,deposits,terms,pay,refused,lease};
+}
+const NOW=1_000_000n;
+test('a new lease ends within 30 days, one that runs may be moved on to 31, and one that is over is changed no more',async()=>{
+ const {p,terms,pay,refused,lease}=await leasing(),id=name(1);
+ assert.deepEqual([await p.read('MAX_LEASE'),await p.read('MAX_RUNNING_LEASE')],[30n*DAY,31n*DAY]);
+ await refused('alice',id,terms(100n*TRX,NOW+30n*DAY+1n,0n),'Invalid');
+ await pay('alice',id,terms(100n*TRX,NOW+30n*DAY,0n));
+ // Taken for 30 days, it may be a day longer at once and no more; that costs no stake.
+ await refused('alice',id,terms(100n*TRX,NOW+31n*DAY+1n,1n),'Invalid');
+ const x=await pay('alice',id,terms(100n*TRX,NOW+31n*DAY,1n));
+ assert.deepEqual(await lease(id),[r.keeper,100n*TRX,NOW+31n*DAY]);assert.equal(await p.read('freeStake',1),900n*TRX);
+ assert.deepEqual(p.logs(x.result).map(e=>e.name),['LeaseSet','DelegationPaid','RewardsPaid']);
+ // The limit goes with the time: ten days later, ten days more. Neither back nor less.
+ p.setTimestamp(NOW+10n*DAY);
+ await refused('alice',id,terms(100n*TRX,NOW+41n*DAY+1n,2n),'Invalid');
+ await pay('alice',id,terms(150n*TRX,NOW+41n*DAY,2n));
+ await refused('alice',id,terms(150n*TRX,NOW+41n*DAY-1n,3n),'Locked');await refused('alice',id,terms(149n*TRX,NOW+41n*DAY,3n),'Locked');
+ // In its last second it still runs; from its end on nothing moves it, whether or not it was taken back.
+ p.setTimestamp(NOW+41n*DAY-1n);await pay('alice',id,terms(150n*TRX,NOW+42n*DAY,3n));
+ p.setTimestamp(NOW+42n*DAY);
+ for(const amount of [150n*TRX,200n*TRX,100n*TRX])await refused('alice',id,terms(amount,NOW+50n*DAY,4n),'Locked');
+ await p.call('endLease',[id],'bob');
+ // What follows is a new lease, with a new one's limit.
+ await refused('alice',id,terms(150n*TRX,NOW+72n*DAY+1n,4n),'Invalid');await pay('alice',id,terms(150n*TRX,NOW+72n*DAY,4n));
+});
+test('a lease is not moved on over exits that wait for stake; an exit asked for a moment ago does not refuse it',async()=>{
+ const {p,terms,pay,refused,lease}=await leasing(100n*TRX),id=name(1);await p.call('seedShares',[r.alice,100n*SHARE,100n*TRX]);
+ await pay('alice',id,terms(95n*TRX,NOW+DAY,0n));
+ await p.call('setBlock',[1005]);await p.call('unmint',[10n*SHARE,0],'alice');
+ // 5 TRX are free and 10 owed: the exit is fresh, then it is not.
+ await pay('alice',id,terms(95n*TRX,NOW+2n*DAY,1n));
+ await p.call('setBlock',[1040]);
+ await refused('alice',id,terms(95n*TRX,NOW+3n*DAY,2n),'Unavailable');
+ assert.deepEqual(await lease(id),[r.keeper,95n*TRX,NOW+2n*DAY]);
+ // Free Bandwidth stake covers the exit as well.
+ await p.call('setFreeStake',[0,5n*TRX]);await pay('alice',id,terms(95n*TRX,NOW+3n*DAY,2n));
+});
+test('a lease may have another name than its order: whoever comes after one that was taken back uses its word again',async()=>{
+ const {p,deposits,terms,pay,refused,lease}=await leasing(),slot=name(7),second='0x'+'b2'.repeat(32);
+ // By the order's own name both calls do the same.
+ const own=await pay('alice',undefined,terms(100n*TRX,NOW+DAY,0n));
+ assert.deepEqual(p.logs(own.result).map(e=>[e.name,e.args.order]),[['LeaseSet',ORDER],['DelegationPaid',ORDER],['RewardsPaid',ORDER]]);
+ await pay('alice',ORDER,terms(100n*TRX,NOW+2n*DAY,1n));assert.equal(await p.read('paidParts',ORDER),2n);
+ // The lease's events name the lease, the payment's name what was signed.
+ const first=await pay('alice',slot,terms(50n*TRX,NOW+DAY,0n));
+ assert.deepEqual(p.logs(first.result).map(e=>[e.name,e.args.order]),[['LeaseSet',slot],['DelegationPaid',ORDER],['RewardsPaid',ORDER]]);
+ // While it is held nobody else gets in: another receiver is refused, and so is every number but the next.
+ await refused('bob',slot,terms(60n*TRX,NOW+DAY,1n,second,r.bob),'Invalid');
+ await refused('alice',slot,terms(50n*TRX,NOW+DAY,0n),'Invalid');
+ p.setTimestamp(NOW+DAY);
+ await refused('bob',slot,terms(60n*TRX,NOW+2n*DAY,1n,second,r.bob),'Invalid');
+ await p.call('endLease',[slot],'keeper');
+ // Then another customer, receiver and amount, with the count going on. A payment of the one before is refused by its number.
+ const next=await pay('bob',slot,terms(60n*TRX,NOW+2n*DAY,1n,second,r.bob));
+ assert.deepEqual(await lease(slot),[r.bob,60n*TRX,NOW+2n*DAY]);assert.equal(await p.read('paidParts',slot),2n);
+ const paid=p.logs(next.result).find(e=>e.name==='DelegationPaid').args;
+ assert.deepEqual([paid.deposit.toLowerCase(),paid.nonce,paid.order],[deposits.bob,1n,second]);
+ await refused('alice',slot,terms(50n*TRX,NOW+2n*DAY,1n),'Invalid');
+ // The deposit pays for its own customer only; both names must be given.
+ await p.reverts('setLeasePaid',[terms(60n*TRX,NOW+2n*DAY,2n,second,r.bob),slot,NOW+2n*DAY,r.bob,1n],'Unauthorized',deposits.alice,{value:TRX});
+ await refused('alice',name(0),terms(50n*TRX,NOW+2n*DAY,0n),'Invalid');await refused('alice',name(8),terms(50n*TRX,NOW+2n*DAY,0n,name(0)),'Invalid');
+});
+test('a payment names the end the lease has: for more time it never makes a new lease, for a new one it never goes to one that is held',async()=>{
+ const {p,terms,pay,refused,lease}=await leasing(),id=name(1);
+ // Nothing is held: a renewal has nothing to go to, whatever end it names.
+ for(const end of [1n,NOW,NOW+DAY])await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,0n),'Locked',end);
+ await pay('alice',id,terms(100n*TRX,NOW+DAY,0n),0n);
+ for(const end of [0n,NOW+DAY-1n,NOW+DAY+1n])await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,1n),'Locked',end);
+ // The lease ran out and was taken back before the renewal came. Its number is still the next one and its time within
+ // a new lease's limit: only the end it names keeps a renewal's price from buying the whole Energy anew.
+ p.setTimestamp(NOW+DAY);await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,1n),'Locked',NOW+DAY);
+ await p.call('endLease',[id],'bob');
+ await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,1n),'Locked',NOW+DAY);assert.equal((await lease(id))[1],0n);
+ await pay('alice',id,terms(100n*TRX,NOW+2n*DAY,1n),0n);
+ // And a payment that would change nothing is not taken.
+ await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,2n),'Invalid');
+ await p.reverts('setDelegationPaid',[terms(100n*TRX,NOW+2n*DAY,2n,id),r.alice,1n],'Invalid',(await p.read('relatedDeposit',r.alice)).toLowerCase(),{value:TRX});
+ await pay('alice',id,terms(101n*TRX,NOW+2n*DAY,2n));
+});
+test('255 payments go under one name, and no more',async()=>{
+ const {p,terms,pay,refused}=await leasing(),id=name(1);
+ for(let part=0n;part<255n;part++)await pay('alice',id,terms(TRX,NOW+1000n+part,part));
+ assert.equal(await p.read('paidParts',id),255n);await refused('alice',id,terms(TRX,NOW+2000n,255n),'Invalid');
+ p.setTimestamp(NOW+5000n);await p.call('endLease',[id],'bob');assert.equal(await p.read('paidParts',id),255n);
+ await refused('alice',id,terms(TRX,NOW+9000n,255n),'Invalid');await refused('alice',id,terms(TRX,NOW+9000n,0n),'Invalid');
+});
+test('leases of one receiver side by side are taken back by one native operation; one that is over is passed over, one that runs refuses all',async()=>{
+ const {p,terms,pay,lease}=await leasing(),ids=[1,2,3,4,5,6].map(name);
+ const receivers=[r.keeper,r.keeper,r.bob,r.keeper,r.keeper,r.keeper];
+ for(const [i,id]of ids.entries())await pay('alice',id,terms(BigInt(10*(i+1))*TRX,NOW+DAY+(i===5?DAY:0n),0n,ORDER,receivers[i]));
+ // One of Bandwidth beside those of Energy, for the same receiver.
+ await p.call('setFreeStake',[0,70n*TRX]);const band=name(7);
+ await p.call('testSetLease',[band,r.keeper,70n*TRX,NOW+DAY,0],'operator');
+ const back=x=>p.logs(x.result).filter(e=>e.name==='TestUndelegated').map(e=>[e.args.receiver.toLowerCase(),e.args.amount,e.args.resource]);
+ const ended=x=>p.logs(x.result).filter(e=>e.name==='LeaseEnded').map(e=>[e.args.order,e.args.amount]);
+ const early=await p.reverts('endLease',[ids[0]],'Locked','bob');assert.ok(early);
+ p.setTimestamp(NOW+DAY);
+ await p.reverts('endLeases',[ids],'Locked','bob');await p.reverts('endLeases',[[]],'Invalid','bob');
+ assert.equal((await lease(ids[0]))[1],10n*TRX,'one whose end has not come leaves all of them as they were');
+ const x=await p.call('endLeases',[[ids[0],ids[1],ids[1],ids[2],name(99),ids[3],band,ids[4]]],'bob');
+ // Every lease has its own event; the native operations are as few as the list allows.
+ assert.deepEqual(ended(x),[[ids[0],10n*TRX],[ids[1],20n*TRX],[ids[2],30n*TRX],[ids[3],40n*TRX],[band,70n*TRX],[ids[4],50n*TRX]]);
+ assert.deepEqual(back(x),[[r.keeper,30n*TRX,1n],[r.bob,30n*TRX,1n],[r.keeper,40n*TRX,1n],[r.keeper,70n*TRX,0n],[r.keeper,50n*TRX,1n]]);
+ assert.equal(await p.read('freeStake',1),940n*TRX);assert.equal(await p.read('freeStake',0),70n*TRX);
+ // Whoever comes second: no failure, no event, nothing taken back twice.
+ for(const again of [await p.call('endLease',[ids[0]],'alice'),await p.call('endLeases',[ids.slice(0,5)],'alice'),await p.call('endLease',[name(99)],'alice')]){
+  assert.deepEqual(p.logs(again.result),[]);assert.deepEqual(again.result.vain,[]);
+ }
+ assert.equal(await p.read('freeStake',1),940n*TRX);
+});
+test('an exit group is said to be sealed and ready by its place among the others',async()=>{
+ const p=await unitPool();await p.call('seedShares',[r.alice,100n*SHARE,100n*TRX]);
+ const group=async id=>{const e=await p.read('exitEpochs',id);return [e.outstanding,e.isSealed,e.ready];};
+ await p.call('unmint',[10n*SHARE,0],'alice');assert.deepEqual(await group(1),[10n*TRX,false,false]);assert.deepEqual(await group(2),[0n,false,false]);
+ await p.fundCash(10n*TRX);await p.call('settleEpochs',[32],'bob');assert.deepEqual(await group(1),[10n*TRX,true,true]);
+ assert.deepEqual(artifact('TronEnergyPool').abi.find(x=>x.name==='exitEpochs').outputs.map(x=>[x.name,x.type]),[['outstanding','uint256'],['isSealed','bool'],['ready','bool']]);
+ // Paid out it is as if it had never been.
+ await p.call('withdraw',[1,10n*TRX],'bob');assert.deepEqual(await group(1),[0n,false,false]);assert.deepEqual(await group(0),[0n,false,false]);
+});
+test('no call writes what it leaves as it was',async()=>{
+ const {p,terms,pay}=await leasing();await p.call('seedShares',[r.alice,500n*SHARE,500n*TRX]);await p.call('setNetwork',[14,32]);await p.call('setClock',[1_000_000]);
+ await p.call('setFreeStake',[0,20n*TRX]);
+ const clean=async(what,call)=>{const x=await call;assert.deepEqual(x.result.vain,[],what);return x;};
+ await clean('first lease',pay('alice',name(1),terms(100n*TRX,NOW+DAY,0n)));
+ await clean('larger',pay('alice',name(1),terms(200n*TRX,NOW+DAY,1n)));
+ await clean('later end',pay('alice',name(1),terms(200n*TRX,NOW+2n*DAY,2n)));
+ await clean('settle, nothing there',p.call('settleEpochs',[32],'bob'));
+ await clean('exit',p.call('unmint',[30n*SHARE,0],'alice'));await clean('exit',p.call('unmint',[5n*SHARE,0],'alice'));
+ await clean('turned back',p.call('cancelUnmint',[2,0],'alice'));
+ await p.call('setFreeStake',[1,10n*TRX]);await p.call('setBlock',[1100]);
+ const cycle=await clean('unstake of both',p.call('unstake',[],'bob'));
+ assert.deepEqual(p.logs(cycle.result).filter(e=>e.name==='UnstakeStarted').map(e=>e.args.assets),[10n*TRX,20n*TRX]);assert.equal(await p.read('inFlight'),30n*TRX);
+ await clean('unstake, nothing to do',p.call('unstake',[],'bob'));
+ await p.fundCash(30n*TRX);await clean('funded',p.call('settleEpochs',[32],'bob'));
+ await clean('a part paid',p.call('withdraw',[1,10n*TRX],'bob'));await clean('the rest paid',p.call('withdraw',[1,20n*TRX],'bob'));
+ // The rewards of voting, taken while the exits need all of the cash: in the books. Nothing to take: nothing written.
+ await clean('no rewards',p.call('claimVotingRewards',[1],'operator'));await clean('no rewards',p.call('collectVotingRewards',[],'bob'));
+ p.setTimestamp(NOW+2n*DAY);await clean('ended',p.call('endLeases',[[name(1)]],'bob'));
+ await clean('its word again',pay('bob',name(1),terms(100n*TRX,NOW+3n*DAY,3n)));
+});
+test('the surplus goes to a contract as to anyone; one that takes none refuses it',async()=>{
+ const p=await unitPool(),holder=await p.deploy('ContractHolder',[]),refusing=await p.deploy('RefusingReceiver',[]);await p.fund(p.pool,10n*TRX);
+ const x=await p.call('withdrawSurplus',[holder,4n*TRX],'operator');assert.deepEqual(p.logs(x.result).map(e=>[e.name,e.args.assets]),[['SurplusWithdrawn',4n*TRX]]);
+ assert.equal(await p.balance(holder),4n*TRX);
+ await p.reverts('withdrawSurplus',[refusing,TRX],'Unavailable','operator');await p.reverts('withdrawSurplus',[holder,7n*TRX],'Unavailable','operator');
+ await p.reverts('withdrawSurplus',[holder,TRX],'Unauthorized','alice');assert.equal(await p.balance(p.pool),6n*TRX);
 });
 test('populated proxy storage survives an implementation update and old admin loses authority',async()=>{
  const p=await unitPool();await p.call('seedShares',[r.alice,100n*SHARE,100n*TRX]);

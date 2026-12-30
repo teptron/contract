@@ -22,6 +22,20 @@ export async function unitPool(build=compiled){
  }))}});
  let nativeFailure;
  vm.evm.events.on('step',step=>{if(step.opcode.name==='INVALID')nativeFailure='Unsupported TRON native opcode in offline unit VM';});
+ // Every slot written, as it is after the last call that stood. `vain` names what a call
+ // wrote and left as it was before: on TRON each such write is paid for, none is refunded.
+ const kept=new Map();let written=new Map();
+ vm.evm.events.on('step',step=>{
+  if(step.opcode.name!=='SSTORE')return;
+  const [value,key]=step.stack.slice(-2);
+  const slot=step.address.toString()+':'+key.toString(16),before=written.get(slot)??[];
+  written.set(slot,[...before,value]);
+ });
+ function writes(stood){
+  const vain=[...written].filter(([slot,values])=>values.at(-1)===(kept.get(slot)??0n)).map(([slot])=>slot);
+  if(stood)for(const [slot,values]of written)kept.set(slot,values.at(-1));
+  return vain;
+ }
  for(const addr of Object.values(roles))await vm.stateManager.putAccount(createAddressFromString(addr),createAccount({balance:10n**30n}));
  vm.evm.events.on('beforeMessage',message=>{
   const n=message.to?BigInt(message.to.toString()):0n;
@@ -34,9 +48,10 @@ export async function unitPool(build=compiled){
  }
  async function raw(data,to,role='admin',value=0n){
   const sender=createAddressFromString(roles[role]||role);
-  nativeFailure=undefined;
+  nativeFailure=undefined;written=new Map();
   const result=await vm.evm.runCall({caller:sender,origin:sender,to:to?createAddressFromString(to):undefined,data:hexToBytes(data),value,gasLimit:25_000_000n,block});
   if(nativeFailure)throw Error(nativeFailure);
+  result.vain=writes(!result.execResult.exceptionError);
   return result;
  }
  async function deploy(name,params){

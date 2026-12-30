@@ -99,8 +99,9 @@ present price. It works only while the group is open. A group is sealed by an `u
 something, or by `settleEpochs` once the TRX in the pool cover every exit there is. Anyone may call
 either, but neither seals a group for which the pool has nothing yet and has taken nothing.
 
-**How long it takes.** There is no upper bound in the contract. An exit waits for free stake (a
-lease lasts up to 30 days from its last payment), for the next round, for the network's delay, and
+**How long it takes.** There is no upper bound in the contract. An exit waits for free stake (no
+lease ends later than 31 days from its last payment, and none is paid for more time or stake while
+exits that are not fresh lack theirs), for the next round, for the network's delay, and
 for the groups before its own. A small exit in a large group waits for the whole group.
 
 **Contracts as holders.** A contract is paid like any owner. Its code runs when the TRX come, on the
@@ -125,38 +126,55 @@ round, the next one if it has the free stake and the slots, and the whole group 
 
 ## Leases
 
-A lease is stake of the pool delegated to a receiver until a time. Each belongs to an **order**, a
-32-byte name chosen by whoever makes the call. The contract does not interpret the name. A receiver
-may have leases of several orders side by side.
+A lease is stake of the pool delegated to a receiver until a time. Each has a **name** of 32 bytes,
+chosen by whoever makes the call. The contract does not interpret the name. A receiver may have
+several leases side by side.
 
-`setDelegationPaid(order, owner, toRewards)` is the only way to make or change one. The TRX sent
-with the call are the payment. In one transaction, which happens as a whole or not at all, it
+Two calls make or change one, and nothing else does:
+
+- `setDelegationPaid(order, owner, toRewards)`: the lease bears the name of the order it is paid by;
+- `setLeasePaid(order, lease, runsTo, owner, toRewards)`: the lease has a name of its own. One order
+  can so extend the lease another made, and a new order can take the name of a lease that is over,
+  which costs less Energy than a new name. `runsTo` is the end the caller takes the lease to have, 0
+  where it holds nothing; the call is refused where that is not so. So a payment for more time never
+  makes a new lease of one that is over, and a payment for a new lease never goes to one that is held.
+
+The TRX sent with the call are the payment. In one transaction, which happens as a whole or not at
+all, it
 
 1. checks that the caller is the deposit account of `owner` ([below](#deposit-accounts)), that the
-   deadline has not passed and that `nonce` is the number of parts of this order paid so far;
+   deadline has not passed and that `nonce` is the number of payments made under this name so far;
 2. sets the lease to the amount of stake and the end that the call names;
 3. sends `toRewards` of the payment to the rewards contract and the rest to the operator.
 
 The rules of a lease:
 
 - the amount is in SUN of stake, not in units of Energy, and is at least 1 TRX;
-- the end is at most 30 days from the call;
-- before its end a lease can be raised and extended, but not reduced or shortened;
+- the end of a new lease is at most 30 days from the call, that of one that runs at most 31;
+- before its end a lease can be raised and extended, but not reduced or shortened, and a payment
+  that changes neither is refused;
+- from its end on it is changed no more: it can only be ended;
 - its receiver and its resource are fixed as long as it holds stake: also after its end, until
   `endLease`;
-- an order has at most 255 paid parts;
+- a name has at most 255 payments; the count goes on when the name is used again;
 - a call must leave enough free stake for the exits that are not fresh:
 
 ```text
-free Energy stake + free Bandwidth stake + the order's present amount >= exitReserve + the new amount
+free Energy stake + free Bandwidth stake + the lease's present amount >= exitReserve + the new amount
 ```
 
 The contract does not check the price: any payment above zero is taken. Nor does it see what the
 customer signed. Both are the operator's business.
 
-After the end anyone may call `endLease(order)` or `endLeases(orders)` and the stake comes back. The
-names are in the `LeaseSet` events, so this does not depend on the operator. Nothing ends a lease by
-itself.
+After the end anyone may call `endLease(lease)` or `endLeases(names)` and the stake comes back. The
+names are in the `LeaseSet` events, so this does not depend on the operator. A lease that was ended
+before is passed over, so who comes second does not fail; one that still runs refuses the whole call.
+Leases of one receiver and resource that stand side by side in the list come back by one native
+operation, which costs less. Nothing ends a lease by itself.
+
+The events of a payment stand together in the transaction: `LeaseSet` with the name of the lease,
+`DelegationPaid` with that of the order and, if rewards get a part, `RewardsPaid` with that of the
+order. In `LeaseSet` and `LeaseEnded` the field `order` is the name of the lease.
 
 The network adds rules of its own. A single delegation is at least 1 TRX, so a raise smaller than
 that is refused. Resources cannot be delegated to a contract. And `freeStake` is the stake

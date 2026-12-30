@@ -43,5 +43,6 @@ contract UnitPoolHarness is TronEnergyPool {
     }
     function _unfreeze(uint256 amount,uint8 r) internal override { free_[r]-=amount; }
     function _delegate(address,uint256 amount,uint8 r) internal override { free_[r]-=amount; }
-    function _undelegate(address,uint256 amount,uint8 r) internal override { free_[r]+=amount; }
+    event TestUndelegated(address receiver,uint256 amount,uint8 resource);
+    function _undelegate(address receiver,uint256 amount,uint8 r) internal override { free_[r]+=amount;emit TestUndelegated(receiver,amount,r); }
 }

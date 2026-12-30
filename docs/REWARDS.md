@@ -12,7 +12,7 @@ pays it. The contract does not check the rule.
 
 ## How TRX come in
 
-- **From the pool.** `setDelegationPaid(order, owner, toRewards)` sends `toRewards` of the payment to
+- **From the pool.** `setDelegationPaid(order, owner, toRewards)` and `setLeasePaid` send `toRewards` of the payment to
   the contract named in the pool's `rewards`, and the rest to the operator. If either transfer fails, the
   whole call is undone. The operator names the amount in every call; the pool only checks that it is not
   more than the payment. While `rewards` is zero, `toRewards` must be zero too. After `DelegationPaid`,

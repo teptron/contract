@@ -7,7 +7,9 @@ contract TronEnergyPool {
     string public constant name = "Tron Energy Pool";
     string public constant symbol = "TEP";
     uint8 public constant decimals = 18;
+    // The latest end of a new lease and of one that runs, each from the call.
     uint256 public constant MAX_LEASE = 30 days;
+    uint256 public constant MAX_RUNNING_LEASE = 31 days;
     uint256 public constant MAX_EXIT_GROUPS = 32;
     uint256 private constant VS = 1e12;
     uint256 private constant MIN_STAKE = 1e6;
@@ -38,29 +40,33 @@ contract TronEnergyPool {
     // current or the previous exit window, the exit does not yet bound delegation.
     struct ExitTicket { address owner; uint128 assets; uint64 epoch; uint64 madeAt; }
     mapping(uint256 => ExitTicket) public exitTickets;
-    // A sealed epoch is funded in full before any of its tickets can withdraw.
-    // No holder/ticket scan is needed to service a global native unstake.
-    struct ExitEpoch { uint256 outstanding; bool isSealed; bool ready; }
-    mapping(uint256 => ExitEpoch) public exitEpochs;
+    // What is still owed to each epoch. A sealed epoch is funded in full before any of
+    // its tickets can withdraw. No holder/ticket scan is needed to service a global
+    // native unstake. Epochs are sealed and funded in their order, so openEpoch and
+    // settleCursor say which are (exitEpochs); nothing is written for it per epoch.
+    mapping(uint256 => uint256) private exitOutstanding;
 
     address public operator;
     uint64 public operatorEpoch;
     bytes public operatorDepositKey; // compressed secp256k1 deposit root (33); prototype relation v1
-    bool private payingDelegation;
+    // Not used any more; the slot stays, for the variables after it keep theirs.
+    bool private unused19;
     // `order` names what the payer signed (the hash of the standing grant or of the
     // single request). The contract does not interpret it: it only carries the name
     // into the payment record, so every fill of one order can be found by it.
     struct PaidOrder { address receiver; uint128 amount; uint64 expiry; uint8 resource; uint256 nonce; uint256 deadline; bytes32 order; }
-    // What one order holds delegated to its receiver, under the order's name. The
-    // native ledger keeps one sum per receiver and cannot tell orders apart, so a
-    // receiver with several orders needs each of them recorded: its own amount and
-    // its own end. One word, so that an order costs one storage slot:
+    // What one lease holds delegated to its receiver, under the lease's name: the
+    // order's own, or another the payment gives (setLeasePaid). The native ledger
+    // keeps one sum per receiver and cannot tell leases apart, so a receiver with
+    // several of them needs each recorded: its own amount and its own end. One
+    // word, so that a lease costs one storage slot:
     // receiver (160 bits) | amount in sun (55) | paid parts (8) | resource (1) |
     // expiry in seconds (32).
-    // Ending a lease clears the amount only; the word stays for a later fill of the
-    // same order. The count of paid parts is the order's own: it only grows, a part
-    // names the count it follows, and so the parts of one order go in their order
-    // while orders — those of one deposit too — are not linked to one another.
+    // Ending a lease clears the amount only; the word stays, and a later lease under
+    // the same name, of whichever order and receiver, is written over it for less than
+    // a new word costs. The count of paid parts belongs to the name: it only grows, a
+    // payment names the count it follows, and so the payments of one name go in their
+    // order while names — those of one deposit too — are not linked to one another.
     // No amount reaches past its 55 bits: 2^55 sun is 36 thousand million TRX.
     mapping(bytes32 => uint256) private leaseWord;
     // Where the holders' part of a paid delegation goes (docs/REWARDS.md). How
@@ -108,6 +114,7 @@ contract TronEnergyPool {
     event UnstakeStarted(uint8 resource,uint256 assets,uint256 nextUnstakeAt);
     event NativeReturned(uint256 assets);
     event PrincipalWithdrawn(uint256 indexed id,address indexed owner,uint256 assets);
+    // `order` of these two is the lease's name: the order's own, unless setLeasePaid gave another.
     event LeaseSet(bytes32 indexed order,address indexed receiver,uint8 resource,uint128 amount,uint64 expiry);
     event LeaseEnded(bytes32 indexed order,address indexed receiver,uint8 resource,uint128 amount);
     event DelegationPaid(address indexed deposit,address indexed operator,uint256 nonce,uint256 fee,bytes32 indexed order);
@@ -234,6 +241,12 @@ contract TronEnergyPool {
     function stakeState() external view returns(uint256 needed,uint256 energy,uint256 bandwidth,uint256 fresh) {
         needed=unstakeNeeded();energy=freeStake(1);bandwidth=freeStake(0);fresh=freshExits();
     }
+    // An exit group: what it is still owed, whether it takes no more exits, and
+    // whether its exits can be paid. All three are nothing for a group owed nothing.
+    function exitEpochs(uint256 epoch) external view returns(uint256 outstanding,bool isSealed,bool ready) {
+        outstanding=exitOutstanding[epoch];
+        if(outstanding>0){isSealed=epoch<openEpoch;ready=epoch<settleCursor;}
+    }
     // The network's own operations on the stake, each in one place.
     function _unfreeze(uint256 amount,uint8 r) internal virtual { unfreezebalancev2(amount,r); }
     function _delegate(address receiver,uint256 amount,uint8 r) internal virtual { payable(receiver).delegateResource(amount,r); }
@@ -268,7 +281,9 @@ contract TronEnergyPool {
     function withdrawSurplus(address recipient,uint128 assets) external onlyOperator {
         if(recipient==address(0)||recipient==address(this)||assets==0)revert Invalid();
         if(assets>surplusBalance())revert Unavailable();
-        payable(recipient).transfer(assets);emit SurplusWithdrawn(recipient,assets);
+        emit SurplusWithdrawn(recipient,assets);
+        (bool ok,)=payable(recipient).call{value:assets}("");
+        if(!ok)revert Unavailable();
     }
 
     // Anyone can move earned native rewards into recognized pool cash.
@@ -276,13 +291,16 @@ contract TronEnergyPool {
     function collectVotingRewards() external returns(uint256) { return _collectVotingRewards(); }
     function claimVotingRewards(uint8 r) external onlyOperator returns(uint256 collected,uint256 staked) {
         if(r>1)revert Invalid();
-        collected=_collectVotingRewards();
+        collected=_receiveVotingRewards();
+        uint256 liquid=accountedLiquid+collected;uint256 tracked=votingRewardLiquid+collected;
         // Every exit has priority over compounding. Sub-1-TRX dust stays liquid.
-        uint256 free=accountedLiquid>totalReserved?accountedLiquid-totalReserved:0;
-        staked=free<votingRewardLiquid?free:votingRewardLiquid;
-        if(staked<MIN_STAKE)return(collected,0);
-        accountedLiquid-=staked;votingRewardLiquid-=staked;nonLiquid+=staked;
-        freezebalancev2(staked,r);emit Staked(r,staked);
+        uint256 free=liquid>totalReserved?liquid-totalReserved:0;
+        staked=free<tracked?free:tracked;
+        if(staked<MIN_STAKE)staked=0;
+        // What is staked at once never lay in the books: they are written for the difference.
+        if(staked!=collected){accountedLiquid=liquid-staked;votingRewardLiquid=tracked-staked;}
+        if(staked==0)return(collected,0);
+        nonLiquid+=staked;freezebalancev2(staked,r);emit Staked(r,staked);
     }
     function voteForSrs(address[] calldata srs,uint256[] calldata counts) external onlyOperator {
         if(srs.length!=counts.length||srs.length>30)revert Invalid();
@@ -294,7 +312,7 @@ contract TronEnergyPool {
         uint256 assets=previewUnmint(shares);
         if(assets==0||assets<minAssets||assets>type(uint128).max||openEpoch>type(uint64).max)revert Slippage();
         _burn(msg.sender,shares);totalReserved+=assets;
-        exitEpochs[openEpoch].outstanding+=assets;
+        exitOutstanding[openEpoch]+=assets;
         id=++nextExitId;
         exitTickets[id]=ExitTicket(msg.sender,uint128(assets),uint64(openEpoch),uint64(_blockNumber()));
         _addFreshExit(assets);
@@ -307,10 +325,10 @@ contract TronEnergyPool {
     function cancelUnmint(uint256 id,uint256 minShares) external {
         ExitTicket memory t=exitTickets[id];
         if(t.owner!=msg.sender||t.assets==0)revert Unauthorized();
-        if(exitEpochs[t.epoch].isSealed)revert Unavailable();
+        if(t.epoch<openEpoch)revert Unavailable();
         uint256 shares=previewMint(t.assets);
         if(shares==0||shares<minShares||shares>type(uint128).max)revert Slippage();
-        exitEpochs[t.epoch].outstanding-=t.assets;
+        exitOutstanding[t.epoch]-=t.assets;
         totalReserved-=t.assets;delete exitTickets[id];
         _removeFreshExit(t.madeAt,t.assets);
         _mint(t.owner,shares);emit Minted(t.owner,t.assets,shares);
@@ -353,12 +371,11 @@ contract TronEnergyPool {
         amount=energy+bandwidth;
         if(amount==0)return 0;
         _sealOpenEpoch();
-        nextUnstakeAt=clock+unstakeInterval();
+        nextUnstakeAt=clock+unstakeInterval();inFlight+=amount;
         if(energy>0)_startUnstake(energy,1);
         if(bandwidth>0)_startUnstake(bandwidth,0);
     }
     function _startUnstake(uint256 amount,uint8 r) private {
-        inFlight+=amount;
         uint256 beforeBalance=address(this).balance;
         _unfreeze(amount,r);
         _creditReturn(address(this).balance-beforeBalance);
@@ -388,15 +405,16 @@ contract TronEnergyPool {
     }
     // Advance only through unfunded groups; fully funded sleeping owners are skipped.
     function _settleEpochs(uint256 maxEpochs) private returns(uint256 processed) {
-        uint256 cash=accountedLiquid-readyLiabilities;
+        uint256 ready=readyLiabilities;
+        uint256 cash=accountedLiquid-ready;
         uint256 cursor=settleCursor;
         while(processed<maxEpochs&&cursor<openEpoch){
-            ExitEpoch storage e=exitEpochs[cursor];
-            if(e.outstanding>cash)break;
-            cash-=e.outstanding;readyLiabilities+=e.outstanding;e.ready=true;
-            emit EpochReady(cursor,e.outstanding);++cursor;++processed;
+            uint256 due=exitOutstanding[cursor];
+            if(due>cash)break;
+            cash-=due;ready+=due;
+            emit EpochReady(cursor,due);++cursor;++processed;
         }
-        settleCursor=cursor;
+        if(processed>0){readyLiabilities=ready;settleCursor=cursor;}
     }
     // Any caller can pay a funded ticket, always to its recorded owner. An owner that is
     // a contract runs its own code when it is paid, on the caller's Energy and without a
@@ -405,24 +423,23 @@ contract TronEnergyPool {
     function withdraw(uint256 id,uint128 assets) external {
         ExitTicket storage t=exitTickets[id];
         if(t.owner==address(0)||assets==0||assets>t.assets)revert Invalid();
-        ExitEpoch storage e=exitEpochs[t.epoch];
-        if(!e.ready)revert Unavailable();
+        if(t.epoch>=settleCursor)revert Unavailable();
         address owner=t.owner;
         _removeFreshExit(t.madeAt,assets);
-        t.assets-=assets;e.outstanding-=assets;
+        exitOutstanding[t.epoch]-=assets;
         readyLiabilities-=assets;totalReserved-=assets;accountedLiquid-=assets;
         // Cash is fungible: spending it consumes tracked reward cash first.
-        if(votingRewardLiquid>assets)votingRewardLiquid-=assets;else votingRewardLiquid=0;
-        if(e.outstanding==0)delete exitEpochs[t.epoch];
-        if(t.assets==0)delete exitTickets[id];
+        uint256 tracked=votingRewardLiquid;
+        if(tracked>0)votingRewardLiquid=tracked>assets?tracked-assets:0;
+        if(assets==t.assets)delete exitTickets[id];else t.assets-=assets;
         emit PrincipalWithdrawn(id,owner,assets);
         (bool ok,)=payable(owner).call{value:assets}("");
         if(!ok)revert Unavailable();
     }
     function _sealOpenEpoch() private {
-        ExitEpoch storage e=exitEpochs[openEpoch];
-        if(e.outstanding==0)return;
-        e.isSealed=true;emit EpochSealed(openEpoch,e.outstanding);++openEpoch;
+        uint256 epoch=openEpoch;uint256 due=exitOutstanding[epoch];
+        if(due==0)return;
+        emit EpochSealed(epoch,due);openEpoch=epoch+1;
     }
 
     // Prototype public derivation: D = root + hash(domain, pool, owner) * G.
@@ -439,19 +456,35 @@ contract TronEnergyPool {
         if(child==address(0))revert Invalid();
         return child;
     }
-    // The only production delegation entry point: related deposit EOA + value.
+    // The production delegation entry points: related deposit EOA + value.
     // A revert undoes payment, lease and native delegation together.
     // `toRewards` of the payment goes to the rewards contract, the rest to the operator.
-    // The parts of one order go in their order: `order.nonce` is the number of parts
-    // of this order paid before, and a part that names another number is refused.
-    // The number lives in the order's own lease word, which this call reads and
-    // writes anyway, so it costs no slot. Orders are not linked to one another,
+    // The payments of one lease go in their order: `order.nonce` is the number of
+    // payments made under its name before, and one that names another number is refused.
+    // The number lives in the lease's own word, which this call reads and
+    // writes anyway, so it costs no slot. Leases are not linked to one another,
     // those of one deposit neither: any number of them may be paid in one block.
+    // No guard against a call from within: the caller must be a deposit account, which
+    // has a key and no code, and the lease stands written before anything is sent.
     function setDelegationPaid(PaidOrder calldata order,address owner,uint256 toRewards) external payable {
-        if(payingDelegation||msg.value==0||toRewards>msg.value||block.timestamp>order.deadline)revert Invalid();
+        _payLease(order,order.order,owner,toRewards);
+    }
+    // The same for a lease under another name than the order's. `runsTo` is the end the
+    // caller takes the lease to have now, 0 where it holds nothing. So a payment for
+    // more time never makes a new lease of one that is over, and a payment for a new
+    // lease never goes to one that is held.
+    // The logs of either call are LeaseSet (the lease), DelegationPaid (the order) and,
+    // if rewards get a part, RewardsPaid (the order), with nothing between them.
+    function setLeasePaid(PaidOrder calldata order,bytes32 lease,uint64 runsTo,address owner,uint256 toRewards) external payable {
+        if(order.order==bytes32(0))revert Invalid();
+        (,,uint128 held,uint64 end)=leases(lease);
+        if(runsTo!=(held>0?end:0))revert Locked();
+        _payLease(order,lease,owner,toRewards);
+    }
+    function _payLease(PaidOrder calldata order,bytes32 lease,address owner,uint256 toRewards) private {
+        if(msg.value==0||toRewards>msg.value||block.timestamp>order.deadline)revert Invalid();
         if(msg.sender!=relatedDeposit(owner))revert Unauthorized();
-        payingDelegation=true;
-        _setLease(order.order,order.receiver,order.amount,order.expiry,order.resource,order.nonce);
+        _setLease(lease,order.receiver,order.amount,order.expiry,order.resource,order.nonce);
         address recipient=operator;
         // Record against the authorizing operator before its receiver callback can
         // rotate admin/operator state. Any failed transfer still reverts this log.
@@ -465,29 +498,34 @@ contract TronEnergyPool {
         }
         (bool ok,)=payable(recipient).call{value:msg.value-toRewards}("");
         if(!ok)revert Unavailable();
-        payingDelegation=false;
     }
-    function leases(bytes32 order) public view returns(address receiver,uint8 resource,uint128 amount,uint64 expiry) {
-        uint256 word=leaseWord[order];
+    function leases(bytes32 lease) public view returns(address receiver,uint8 resource,uint128 amount,uint64 expiry) {
+        uint256 word=leaseWord[lease];
         return (address(uint160(word)),uint8((word>>223)&1),uint128((word>>160)&LEASE_AMOUNT),uint64(word>>224));
     }
-    // How many parts of the order were paid: the number its next part must name.
-    function paidParts(bytes32 order) public view returns(uint256) {
-        return (leaseWord[order]>>LEASE_PARTS_AT)&LEASE_PARTS;
+    // How many payments were made under the lease's name: the number the next must name.
+    function paidParts(bytes32 lease) public view returns(uint256) {
+        return (leaseWord[lease]>>LEASE_PARTS_AT)&LEASE_PARTS;
     }
-    // Bring the order's lease to the target: a further fill raises the amount, a
-    // renewal moves the end. Until its end a lease can be neither reduced nor
-    // shortened; other orders of the same receiver are not touched. `part` is the
-    // number of parts paid before this one; the word keeps one more.
+    // Bring the lease to the target: a further fill raises the amount, a renewal
+    // moves the end. A lease is never reduced or shortened, and one whose end has
+    // come is changed no more: it is taken back (endLease), and what follows is a new
+    // lease. Other leases of the same receiver are not touched. `part` is the
+    // number of payments before this one; the word keeps one more.
+    // Every payment, a renewal that adds no stake too, needs the exits' stake to be
+    // free: so no lease is moved on over exits that wait for its stake.
     function _setLease(bytes32 id,address receiver,uint128 targetAmount,uint64 targetExpiry,uint8 r,uint256 part) internal {
-        if(id==bytes32(0)||r>1||receiver==address(0)||receiver==address(this)||targetAmount<MIN_STAKE||targetAmount>LEASE_AMOUNT||targetExpiry<=block.timestamp||targetExpiry>block.timestamp+MAX_LEASE)revert Invalid();
+        if(id==bytes32(0)||r>1||receiver==address(0)||receiver==address(this)||targetAmount<MIN_STAKE||targetAmount>LEASE_AMOUNT||targetExpiry<=block.timestamp)revert Invalid();
         if(part!=paidParts(id)||part==LEASE_PARTS)revert Invalid();
         (address oldReceiver,uint8 oldResource,uint128 oldAmount,uint64 oldExpiry)=leases(id);
         if(oldAmount>0){
-            // What the order still holds is with one receiver; it cannot be moved to another under the same name.
+            // What the lease still holds is with one receiver; it cannot be moved to another under the same name.
             if(oldReceiver!=receiver||oldResource!=r)revert Invalid();
-            if(block.timestamp<oldExpiry&&(targetAmount<oldAmount||targetExpiry<oldExpiry))revert Locked();
+            if(block.timestamp>=oldExpiry||targetAmount<oldAmount||targetExpiry<oldExpiry)revert Locked();
+            // A payment that changes nothing is refused rather than taken.
+            if(targetAmount==oldAmount&&targetExpiry==oldExpiry)revert Invalid();
         }
+        if(targetExpiry>block.timestamp+(oldAmount>0?MAX_RUNNING_LEASE:MAX_LEASE))revert Invalid();
         uint256 free=freeStake(r);
         // Reserve enough free native stake for all uncovered exits but the fresh
         // ones (see exitWindows). No liquid funds are ever auto-staked by a delegate call.
@@ -495,22 +533,39 @@ contract TronEnergyPool {
         if(targetAmount>oldAmount&&targetAmount-oldAmount>free)revert Unavailable();
         leaseWord[id]=uint256(uint160(receiver))|(uint256(targetAmount)<<160)|((part+1)<<LEASE_PARTS_AT)|(uint256(r)<<223)|(uint256(targetExpiry)<<224);
         if(targetAmount>oldAmount)_delegate(receiver,targetAmount-oldAmount,r);
-        else if(targetAmount<oldAmount)_undelegate(receiver,oldAmount-targetAmount,r);
         emit LeaseSet(id,receiver,r,targetAmount,targetExpiry);
     }
-    // Anyone may take back what an order held once its end has passed: the order's
-    // name is in the events, so this does not depend on the operator.
-    function endLease(bytes32 id) public {
-        (address receiver,uint8 r,uint128 amount,uint64 expiry)=leases(id);
-        if(amount==0||block.timestamp<expiry)revert Locked();
-        leaseWord[id]&=~(LEASE_AMOUNT<<160);
-        _undelegate(receiver,amount,r);emit LeaseEnded(id,receiver,r,amount);
+    // Anyone may take back what a lease held once its end has passed: its name is in
+    // the events, so this does not depend on the operator. One that holds nothing any
+    // more is passed over, so whoever comes second pays for no failure; one whose end
+    // has not come is refused.
+    function endLease(bytes32 lease) external {
+        (address receiver,uint8 r,uint128 amount)=_endLease(lease);
+        if(amount>0)_undelegate(receiver,amount,r);
     }
-    function endLeases(bytes32[] calldata ids) external {
+    // Leases of one receiver and resource that stand side by side in the list are
+    // taken back by one native operation: whoever sorts them pays less.
+    function endLeases(bytes32[] calldata names) external {
         // How many at once is the caller's to choose: every lease is checked by
         // itself, and a call too large for one transaction costs only its sender.
-        if(ids.length==0)revert Invalid();
-        for(uint256 i;i<ids.length;++i)endLease(ids[i]);
+        if(names.length==0)revert Invalid();
+        address last;uint8 kind;uint256 sum;
+        for(uint256 i;i<names.length;++i){
+            (address receiver,uint8 r,uint128 amount)=_endLease(names[i]);
+            if(amount==0)continue;
+            if(sum>0&&(receiver!=last||r!=kind)){_undelegate(last,sum,kind);sum=0;}
+            last=receiver;kind=r;sum+=amount;
+        }
+        if(sum>0)_undelegate(last,sum,kind);
+    }
+    // The record alone; the caller takes back the stake of what is returned.
+    function _endLease(bytes32 lease) private returns(address receiver,uint8 r,uint128 amount) {
+        uint64 expiry;
+        (receiver,r,amount,expiry)=leases(lease);
+        if(amount==0)return(receiver,r,0);
+        if(block.timestamp<expiry)revert Locked();
+        leaseWord[lease]&=~(LEASE_AMOUNT<<160);
+        emit LeaseEnded(lease,receiver,r,amount);
     }
 
     function approve(address spender,uint256 value) external returns(bool) {
@@ -534,9 +589,13 @@ contract TronEnergyPool {
     function _votingRewards() internal view virtual returns(uint256) { return rewardBalance(); }
     function _takeVotingRewards() internal virtual returns(uint256) { return withdrawreward(); }
     function _collectVotingRewards() private returns(uint256 amount) {
+        amount=_receiveVotingRewards();
+        if(amount>0){accountedLiquid+=amount;votingRewardLiquid+=amount;}
+    }
+    // Takes them from the network; the caller writes them in the books.
+    function _receiveVotingRewards() private returns(uint256 amount) {
         if(_votingRewards()==0)return 0;
-        amount=_takeVotingRewards();accountedLiquid+=amount;votingRewardLiquid+=amount;
-        emit VotingRewardsCollected(amount);
+        amount=_takeVotingRewards();emit VotingRewardsCollected(amount);
     }
     function _mint(address owner,uint256 value) private {
         balanceOf[owner]+=value;totalSupply+=value;emit Transfer(address(0),owner,value);
