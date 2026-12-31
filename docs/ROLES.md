@@ -48,7 +48,7 @@ powers. By naming a rewards contract it decides where the holders' part of renta
 | Send surplus to any address | `withdrawSurplus` | Only TRX that reached the pool by a plain transfer |
 | Turn surplus into a deposit | `mintSurplusFor` | At the present price |
 | Turn surplus into income of the pool | `addRewards(surplusAssets, resource)` | |
-| Lease stake | `setDelegationPaid`, `setLeasePaid`, through the deposit accounts whose keys it holds | Must leave free what the exits need, but for the fresh ones; at most 30 days ahead, 31 for a lease that runs |
+| Lease stake | `setDelegationPaid`, `setLeasePaid`, through the deposit accounts whose keys it holds | Must leave free what the exits need, but for the fresh ones; at most 30 days ahead, 31 for a lease that holds stake already |
 
 The operator receives the part of every payment that it does not state for the rewards contract. That
 part is its own choice in each call and may be zero. So is the price: a lease of the whole free

@@ -467,11 +467,11 @@ contract TronEnergyPool {
     // No guard against a call from within: the caller must be a deposit account, which
     // has a key and no code, and the lease stands written before anything is sent.
     function setDelegationPaid(PaidOrder calldata order,address owner,uint256 toRewards) external payable {
-        _payLease(order,order.order,owner,toRewards);
+        _payLease(order,order.order,owner,toRewards,false);
     }
     // The same for a lease under another name than the order's. `runsTo` is the end the
     // caller takes the lease to have now, 0 where it holds nothing. So a payment for
-    // more time never makes a new lease of one that is over, and a payment for a new
+    // more time never makes a new lease of one that was taken back, and a payment for a new
     // lease never goes to one that is held.
     // The logs of either call are LeaseSet (the lease), DelegationPaid (the order) and,
     // if rewards get a part, RewardsPaid (the order), with nothing between them.
@@ -479,12 +479,12 @@ contract TronEnergyPool {
         if(order.order==bytes32(0))revert Invalid();
         (,,uint128 held,uint64 end)=leases(lease);
         if(runsTo!=(held>0?end:0))revert Locked();
-        _payLease(order,lease,owner,toRewards);
+        _payLease(order,lease,owner,toRewards,runsTo>0);
     }
-    function _payLease(PaidOrder calldata order,bytes32 lease,address owner,uint256 toRewards) private {
+    function _payLease(PaidOrder calldata order,bytes32 lease,address owner,uint256 toRewards,bool endNamed) private {
         if(msg.value==0||toRewards>msg.value||block.timestamp>order.deadline)revert Invalid();
         if(msg.sender!=relatedDeposit(owner))revert Unauthorized();
-        _setLease(lease,order.receiver,order.amount,order.expiry,order.resource,order.nonce);
+        _setLease(lease,order.receiver,order.amount,order.expiry,order.resource,order.nonce,endNamed);
         address recipient=operator;
         // Record against the authorizing operator before its receiver callback can
         // rotate admin/operator state. Any failed transfer still reverts this log.
@@ -508,20 +508,22 @@ contract TronEnergyPool {
         return (leaseWord[lease]>>LEASE_PARTS_AT)&LEASE_PARTS;
     }
     // Bring the lease to the target: a further fill raises the amount, a renewal
-    // moves the end. A lease is never reduced or shortened, and one whose end has
-    // come is changed no more: it is taken back (endLease), and what follows is a new
-    // lease. Other leases of the same receiver are not touched. `part` is the
+    // moves the end. A lease is never reduced or shortened. One whose end has come is
+    // changed by a payment that named that very end (`endNamed`, setLeasePaid) and by no
+    // other, for as long as nobody has taken it back (endLease): its stake is with the
+    // receiver all that time. What follows the taking back is a new lease.
+    // Other leases of the same receiver are not touched. `part` is the
     // number of payments before this one; the word keeps one more.
     // Every payment, a renewal that adds no stake too, needs the exits' stake to be
     // free: so no lease is moved on over exits that wait for its stake.
-    function _setLease(bytes32 id,address receiver,uint128 targetAmount,uint64 targetExpiry,uint8 r,uint256 part) internal {
+    function _setLease(bytes32 id,address receiver,uint128 targetAmount,uint64 targetExpiry,uint8 r,uint256 part,bool endNamed) internal {
         if(id==bytes32(0)||r>1||receiver==address(0)||receiver==address(this)||targetAmount<MIN_STAKE||targetAmount>LEASE_AMOUNT||targetExpiry<=block.timestamp)revert Invalid();
         if(part!=paidParts(id)||part==LEASE_PARTS)revert Invalid();
         (address oldReceiver,uint8 oldResource,uint128 oldAmount,uint64 oldExpiry)=leases(id);
         if(oldAmount>0){
             // What the lease still holds is with one receiver; it cannot be moved to another under the same name.
             if(oldReceiver!=receiver||oldResource!=r)revert Invalid();
-            if(block.timestamp>=oldExpiry||targetAmount<oldAmount||targetExpiry<oldExpiry)revert Locked();
+            if((block.timestamp>=oldExpiry&&!endNamed)||targetAmount<oldAmount||targetExpiry<oldExpiry)revert Locked();
             // A payment that changes nothing is refused rather than taken.
             if(targetAmount==oldAmount&&targetExpiry==oldExpiry)revert Invalid();
         }

@@ -137,7 +137,8 @@ Two calls make or change one, and nothing else does:
   can so extend the lease another made, and a new order can take the name of a lease that is over,
   which costs less Energy than a new name. `runsTo` is the end the caller takes the lease to have, 0
   where it holds nothing; the call is refused where that is not so. So a payment for more time never
-  makes a new lease of one that is over, and a payment for a new lease never goes to one that is held.
+  makes a new lease of one that was taken back, and a payment for a new lease never goes to one that is
+  held.
 
 The TRX sent with the call are the payment. In one transaction, which happens as a whole or not at
 all, it
@@ -150,10 +151,11 @@ all, it
 The rules of a lease:
 
 - the amount is in SUN of stake, not in units of Energy, and is at least 1 TRX;
-- the end of a new lease is at most 30 days from the call, that of one that runs at most 31;
-- before its end a lease can be raised and extended, but not reduced or shortened, and a payment
-  that changes neither is refused;
-- from its end on it is changed no more: it can only be ended;
+- the end of a new lease is at most 30 days from the call, that of one that holds stake already at most 31;
+- a lease can be raised and extended, but not reduced or shortened, and a payment that changes neither
+  is refused;
+- from its end on only `setLeasePaid` extends it, which names that end, and only until somebody ends it:
+  the receiver has had its Energy all the time;
 - its receiver and its resource are fixed as long as it holds stake: also after its end, until
   `endLease`;
 - a name has at most 255 payments; the count goes on when the name is used again;

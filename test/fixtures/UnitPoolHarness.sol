@@ -11,7 +11,7 @@ contract UnitPoolHarness is TronEnergyPool {
     uint256 private rewards_;
     // Fixture-only native lease tests. This selector is absent from production ABI.
     function testSetLease(bytes32 order,address receiver,uint128 amount,uint64 expiry,uint8 resource) external onlyOperator {
-        _setLease(order,receiver,amount,expiry,resource,paidParts(order));
+        _setLease(order,receiver,amount,expiry,resource,paidParts(order),false);
     }
     constructor(address a,address op) TronEnergyPool(a,op) {}
     function seedShares(address owner,uint256 shares,uint256 backing) external {

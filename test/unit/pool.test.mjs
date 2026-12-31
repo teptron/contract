@@ -446,7 +446,7 @@ async function leasing(free=1000n*TRX){
  return {p,deposits,terms,pay,refused,lease};
 }
 const NOW=1_000_000n;
-test('a new lease ends within 30 days, one that runs may be moved on to 31, and one that is over is changed no more',async()=>{
+test('a new lease ends within 30 days, one that is held may be moved on to 31 from now, until it is taken back',async()=>{
  const {p,terms,pay,refused,lease}=await leasing(),id=name(1);
  assert.deepEqual([await p.read('MAX_LEASE'),await p.read('MAX_RUNNING_LEASE')],[30n*DAY,31n*DAY]);
  await refused('alice',id,terms(100n*TRX,NOW+30n*DAY+1n,0n),'Invalid');
@@ -461,13 +461,26 @@ test('a new lease ends within 30 days, one that runs may be moved on to 31, and 
  await refused('alice',id,terms(100n*TRX,NOW+41n*DAY+1n,2n),'Invalid');
  await pay('alice',id,terms(150n*TRX,NOW+41n*DAY,2n));
  await refused('alice',id,terms(150n*TRX,NOW+41n*DAY-1n,3n),'Locked');await refused('alice',id,terms(149n*TRX,NOW+41n*DAY,3n),'Locked');
- // In its last second it still runs; from its end on nothing moves it, whether or not it was taken back.
+ // Its end alone changes nothing: until somebody takes it back it is moved on as before, and costs no stake.
  p.setTimestamp(NOW+41n*DAY-1n);await pay('alice',id,terms(150n*TRX,NOW+42n*DAY,3n));
- p.setTimestamp(NOW+42n*DAY);
- for(const amount of [150n*TRX,200n*TRX,100n*TRX])await refused('alice',id,terms(amount,NOW+50n*DAY,4n),'Locked');
- await p.call('endLease',[id],'bob');
- // What follows is a new lease, with a new one's limit.
- await refused('alice',id,terms(150n*TRX,NOW+72n*DAY+1n,4n),'Invalid');await pay('alice',id,terms(150n*TRX,NOW+72n*DAY,4n));
+ p.setTimestamp(NOW+42n*DAY);const free=await p.read('freeStake',1);
+ // Only by the payment that names the end: the other call says nothing of it.
+ await p.reverts('setDelegationPaid',[terms(150n*TRX,NOW+43n*DAY,4n,id),r.alice,1n],'Locked',(await p.read('relatedDeposit',r.alice)).toLowerCase(),{value:TRX});
+ await refused('alice',id,terms(100n*TRX,NOW+50n*DAY,4n),'Locked');await refused('alice',id,terms(150n*TRX,NOW+73n*DAY+1n,4n),'Invalid');
+ const late=await pay('alice',id,terms(150n*TRX,NOW+43n*DAY,4n));
+ assert.deepEqual(p.logs(late.result).map(e=>e.name),['LeaseSet','DelegationPaid','RewardsPaid']);
+ assert.deepEqual(await lease(id),[r.keeper,150n*TRX,NOW+43n*DAY]);assert.equal(await p.read('freeStake',1),free);
+ // It runs again: nobody ends it before the new end. One moved to a time that is past would be over at once, and is refused.
+ await p.reverts('endLease',[id],'Locked','bob');
+ p.setTimestamp(NOW+45n*DAY);
+ for(const end of [NOW+44n*DAY,NOW+45n*DAY])await refused('alice',id,terms(150n*TRX,end,5n),'Invalid');
+ await pay('alice',id,terms(160n*TRX,NOW+46n*DAY,5n));assert.equal(await p.read('freeStake',1),free-10n*TRX);
+ p.setTimestamp(NOW+46n*DAY);await p.call('endLease',[id],'bob');
+ // Taken back it is moved no more. What follows is a new lease, with a new one's limit, and what was signed for the
+ // one before it does not go to it.
+ await refused('alice',id,terms(160n*TRX,NOW+47n*DAY,6n),'Locked',NOW+46n*DAY);
+ await refused('alice',id,terms(150n*TRX,NOW+76n*DAY+1n,6n),'Invalid');await pay('alice',id,terms(150n*TRX,NOW+76n*DAY,6n));
+ for(const part of [6n,7n])await refused('alice',id,terms(160n*TRX,NOW+77n*DAY,part),'Locked',NOW+46n*DAY);
 });
 test('a lease is not moved on over exits that wait for stake; an exit asked for a moment ago does not refuse it',async()=>{
  const {p,terms,pay,refused,lease}=await leasing(100n*TRX),id=name(1);await p.call('seedShares',[r.alice,100n*SHARE,100n*TRX]);
@@ -478,6 +491,8 @@ test('a lease is not moved on over exits that wait for stake; an exit asked for 
  await p.call('setBlock',[1040]);
  await refused('alice',id,terms(95n*TRX,NOW+3n*DAY,2n),'Unavailable');
  assert.deepEqual(await lease(id),[r.keeper,95n*TRX,NOW+2n*DAY]);
+ // Nor when it is over and still held: its stake is what the exits wait for.
+ p.setTimestamp(NOW+2n*DAY);await refused('alice',id,terms(95n*TRX,NOW+3n*DAY,2n),'Unavailable');
  // Free Bandwidth stake covers the exit as well.
  await p.call('setFreeStake',[0,5n*TRX]);await pay('alice',id,terms(95n*TRX,NOW+3n*DAY,2n));
 });
@@ -512,9 +527,10 @@ test('a payment names the end the lease has: for more time it never makes a new 
  for(const end of [1n,NOW,NOW+DAY])await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,0n),'Locked',end);
  await pay('alice',id,terms(100n*TRX,NOW+DAY,0n),0n);
  for(const end of [0n,NOW+DAY-1n,NOW+DAY+1n])await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,1n),'Locked',end);
+ // Over and held, it goes to no new lease, nor to one of another end.
+ p.setTimestamp(NOW+DAY);for(const end of [0n,NOW+DAY+1n])await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,1n),'Locked',end);
  // The lease ran out and was taken back before the renewal came. Its number is still the next one and its time within
  // a new lease's limit: only the end it names keeps a renewal's price from buying the whole Energy anew.
- p.setTimestamp(NOW+DAY);await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,1n),'Locked',NOW+DAY);
  await p.call('endLease',[id],'bob');
  await refused('alice',id,terms(100n*TRX,NOW+2n*DAY,1n),'Locked',NOW+DAY);assert.equal((await lease(id))[1],0n);
  await pay('alice',id,terms(100n*TRX,NOW+2n*DAY,1n),0n);
